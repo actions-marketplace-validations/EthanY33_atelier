@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: write
+  checks: read
 
 jobs:
   release:
@@ -13,14 +14,28 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
 
       - name: Tag matches every version string
         run: npm run check:versions -- --tag "${GITHUB_REF_NAME}"
+
+      # Only a commit already on main whose CI passed may be released. The tag
+      # alone proves neither: check:versions passes on a release branch tip.
+      - name: Tag is on main and CI is green
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch origin main
+          node scripts/release-gate.mjs ancestry "$GITHUB_SHA" origin/main
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs" --paginate \
+            --jq '.check_runs[]' > check-runs.ndjson
+          node scripts/release-gate.mjs checks check-runs.ndjson --ignore "Publish GitHub release"
 
       - name: Extract release notes from CHANGELOG
         run: node scripts/changelog-section.mjs "${GITHUB_REF_NAME#v}" > release-notes.md
@@ -32,10 +47,13 @@ jobs:
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             echo "Release ${GITHUB_REF_NAME} already exists; leaving it as is."
           else
+            # --prerelease for an rc, --latest=false for a backport (scripts/release-flags.mjs)
+            flags="$(git ls-remote --tags --refs origin | sed 's|.*refs/tags/||' \
+              | node scripts/release-flags.mjs "${GITHUB_REF_NAME}")"
             gh release create "${GITHUB_REF_NAME}" \
               --title "atelier ${GITHUB_REF_NAME}" \
               --notes-file release-notes.md \
-              --verify-tag
+              --verify-tag $flags
           fi
 
       # `uses: EthanY33/atelier@v1` resolves through a floating major tag.

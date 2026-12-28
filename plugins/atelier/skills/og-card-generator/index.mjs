@@ -7,14 +7,15 @@
  * network access, and every request aborted. The page itself can never run
  * script or reach the network, whatever a title or brand.json contains.
  */
-import { mkdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import sharp from 'sharp';
 import { formatError, launchChromium } from '../../lib/preflight.mjs';
 import { isMain } from '../../lib/cli.mjs';
-import { isNetworkPath, readJsonFile, readTextFile, resolveBrandPath } from '../../lib/io.mjs';
+import { isNetworkPath, readJsonFile, readTextFile, resolveBrandPath, resolveOutPath, writeFileAtomic } from '../../lib/io.mjs';
+import { takeScreenshot } from '../../lib/screenshot.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const TEMPLATE_PATH = join(__dirname, 'template.html');
@@ -446,7 +447,6 @@ function settleCard(browserPage, { probe, checkFonts }) {
 
 async function renderCard(context, prepared, page, outPath, warn) {
   const html = renderHtml(prepared, page);
-  mkdirSync(dirname(resolve(outPath)), { recursive: true });
   const browserPage = await context.newPage();
   try {
     await browserPage.setContent(html, { waitUntil: 'load' });
@@ -463,8 +463,8 @@ async function renderCard(context, prepared, page, outPath, warn) {
         warn(`font "${name}" is not installed on this machine and no font file was given, so the card uses a fallback font. Pass a font file (--font-display/--font-body, or the fonts option).`);
       }
     }
-    const buf = await browserPage.screenshot({ clip: { x: 0, y: 0, width: WIDTH, height: HEIGHT } });
-    await sharp(buf).png({ compressionLevel: 9 }).toFile(outPath);
+    const buf = await takeScreenshot(browserPage, { clip: { x: 0, y: 0, width: WIDTH, height: HEIGHT } });
+    writeFileAtomic(outPath, await sharp(buf).png({ compressionLevel: 9 }).toBuffer());
   } finally {
     await browserPage.close();
   }
@@ -515,6 +515,7 @@ async function withBrowser(browser, fn) {
  */
 export async function generateCard({ brand, page, outPath, fonts, mark, browser, onWarning } = {}) {
   if (typeof outPath !== 'string' || outPath === '') throw new Error('outPath must be a file path');
+  resolveOutPath(outPath); // refuse a path before the browser starts
   const prepared = prepareBrand(brand, { fonts, mark });
   renderHtml(prepared, page); // validate the page before launching a browser
   const warn = makeWarn(onWarning);
@@ -581,6 +582,7 @@ export async function generateCards({ brand, pages, outDir, fonts, mark, browser
     }
     const slug = page.slug === undefined || page.slug === null || page.slug === '' ? 'index' : page.slug;
     const outPath = slugOutPath(outDir, slug, i);
+    resolveOutPath(outPath);
     const key = resolve(outPath).toLowerCase();
     if (seen.has(key)) {
       throw new Error(`pages[${i}] and pages[${seen.get(key)}] both write ${outPath}; give each page a unique slug`);

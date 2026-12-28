@@ -26,25 +26,26 @@ const snippets = (res) => res.nodes.map((n) => n.snippet);
 // ---------------------------------------------------------------------------
 
 describe('transitions registry', () => {
-  it('ships the eleven designed rules, all in the transitions area', () => {
+  it('ships twelve rules, all in the transitions area', () => {
     expect(Object.keys(R).sort()).toEqual([
       'analytics-without-prerender-guard', 'bfcache-not-restored', 'cache-control-no-store-on-html',
-      'no-beforeunload-always-attached', 'no-unload-handler', 'speculation-rules-csp-gap',
-      'speculation-rules-immediate-abuse', 'vta-duplicate-names', 'vta-no-feature-check',
-      'vta-no-reduced-motion-guard', 'vta-root-transformed',
+      'motion-persists-under-reduced-motion', 'no-beforeunload-always-attached', 'no-unload-handler',
+      'speculation-rules-csp-gap', 'speculation-rules-immediate-abuse', 'vta-duplicate-names',
+      'vta-no-feature-check', 'vta-no-reduced-motion-guard', 'vta-root-transformed',
     ]);
     for (const r of rules) {
       expect(r.area).toBe('transitions');
       expectAsciiNoDash(r.description, r.id);
+      expect(r.description.length, r.id).toBeLessThan(200);
     }
+    // The rule added after the design has no headline group.
     const headline = HEADLINES.transitions.flatMap((h) => h.ruleIds);
-    expect([...headline].sort()).toEqual(rules.map((r) => r.id).sort());
+    expect([...headline, R['motion-persists-under-reduced-motion'].id].sort()).toEqual(rules.map((r) => r.id).sort());
   });
 
   it('marks the dynamic and http-only rules', () => {
-    expect(R['bfcache-not-restored'].phase).toBe('dynamic');
+    expect(rules.filter((r) => r.phase === 'dynamic').map((r) => r.id).sort()).toEqual([R['bfcache-not-restored'].id, R['motion-persists-under-reduced-motion'].id]);
     expect(R['cache-control-no-store-on-html'].requires).toEqual(['http']);
-    expect(rules.filter((r) => r.phase === 'dynamic').length).toBe(1);
   });
 });
 
@@ -84,6 +85,29 @@ describe('no-unload-handler', () => {
       "window.addEventListener('pagehide', a);",
     ].join('\n'))}`));
     expect(res.status).toBe('passed');
+  });
+
+  it('ignores handlers cleared through a chained assignment or void 0', async () => {
+    const res = await check('no-unload-handler', page(script([
+      'function cleanup() { window.onunload = window.onbeforeunload = null; }',
+      'function reset() { window.onunload = void 0; }',
+      'window.onunload = self.onunload = undefined;',
+    ].join('\n'))));
+    expect(res.status).toBe('passed');
+  });
+
+  it('still flags a handler assigned through a chain, with the handler it ends in', async () => {
+    const html = page(script([
+      'window.onunload = window.onpagehide = save;',
+      'window.onunload = handlers.last ||= null;',
+      'function save() {}',
+    ].join('\n')));
+    const res = await check('no-unload-handler', html);
+    expect(snippets(res)).toEqual(['window.onunload = window.onpagehide = save', 'window.onunload = handlers.last ||= null']);
+    const { js } = await contextFor({ 'index.html': html });
+    const [unload] = js.listenersByEvent('unload');
+    expect(unload.handler?.id.name).toBe('save');
+    expect(js.listenersByEvent('pagehide')[0].handler).toBe(unload.handler);
   });
 
   it('honors atelier-ignore comments', async () => {
@@ -126,6 +150,57 @@ describe('no-beforeunload-always-attached', () => {
       "try { x(); } catch (e) { addEventListener('beforeunload', warn); }",
     ].join('\n'))));
     expect(res.status).toBe('passed');
+  });
+
+  it('resolves a ready handler in its own scope when two modules share its name', async () => {
+    const other = "(function () { function init() { document.documentElement.classList.add('ready'); } document.addEventListener('DOMContentLoaded', init); })();";
+    const onEdit = "(function () { var armed = false; function init() { window.addEventListener('beforeunload', function (e) { e.preventDefault(); }); }"
+      + " document.getElementById('f').addEventListener('input', function () { if (!armed) { armed = true; init(); } }); })();";
+    const run = (js) => check('no-beforeunload-always-attached', page(`<form id="f"></form>${script(js)}`));
+    expect((await run(`${onEdit}\n${other}`)).status).toBe('passed');
+    // The same init registered as the ready handler of its own module, or declared in an outer scope, is still flagged.
+    const onReady = "(function () { function init() { window.addEventListener('beforeunload', warn); } document.addEventListener('DOMContentLoaded', init); })();";
+    expect((await run(`${onReady}\n${other}`)).nodes.map((n) => n.location)).toEqual(['index.html:2:34']);
+    const outer = "function init() { window.addEventListener('beforeunload', warn); }\n(function () { window.addEventListener('load', init); })();";
+    expect((await run(outer)).nodes.map((n) => n.location)).toEqual(['index.html:2:19']);
+  });
+
+  it('resolves a function declared in a block to its own block', async () => {
+    const run = (js) => check('no-beforeunload-always-attached', page(`<form id="f"></form>${script(js)}`));
+    const arm = "function init(){ window.addEventListener('beforeunload', w); }";
+    const idle = 'function init(){}';
+    // The armed init is only used on edit; the ready handler is another init in a sibling block.
+    const a = `{ ${arm} f.addEventListener('input', function(){ init(); }); }\n{ ${idle} document.addEventListener('DOMContentLoaded', init); }`;
+    expect((await run(a)).status).toBe('passed');
+    // The armed init is the ready handler of its own block.
+    const b = `{ ${idle} f.addEventListener('input', init); }\n{ ${arm} document.addEventListener('DOMContentLoaded', init); }`;
+    expect((await run(b)).nodes.map((n) => n.location)).toEqual(['index.html:3:20']);
+    // A block function next to an outer function of the same name.
+    const c = "'use strict'; function init(){ window.onbeforeunload = warn; }\n{ function init(){ ok(); } window.addEventListener('load', init); }";
+    expect((await run(c)).status).toBe('passed');
+    // A block function used after its block is still hoisted and still flagged.
+    const d = "{ function init(){ window.onbeforeunload = warn; } }\nwindow.addEventListener('load', init);";
+    expect((await run(d)).nodes.map((n) => n.location)).toEqual(['index.html:2:20']);
+  });
+
+  it('passes guards armed from an event attribute, and flags the ones armed on every load', async () => {
+    const onEdit = await check('no-beforeunload-always-attached', page(
+      '<textarea oninput="window.onbeforeunload = confirmLeave"></textarea>'
+      + '<button onclick="window.addEventListener(\'beforeunload\', warn)">Edit</button>',
+    ));
+    expect(onEdit.status).toBe('passed');
+    const body = (attrs) => `<!doctype html><html><head></head><body ${attrs}><p>x</p></body></html>`;
+    const onLoad = await check('no-beforeunload-always-attached', body('onload="window.onbeforeunload = warn" onpageshow="addEventListener(\'beforeunload\', warn)"'));
+    expect(onLoad.nodes.map((n) => [n.data.via, n.selector])).toEqual([['property', 'body[onload]'], ['addEventListener', 'body[onpageshow]']]);
+    const guarded = await check('no-beforeunload-always-attached', body('onload="if (editor.dirty) window.onbeforeunload = warn"'));
+    expect(guarded.status).toBe('passed');
+  });
+
+  it('reads chained assignments: a clear passes, a handler is flagged', async () => {
+    const cleared = await check('no-beforeunload-always-attached', page(script('window.onbeforeunload = window.onunload = null;\nwindow.onbeforeunload = void 0;')));
+    expect(cleared.status).toBe('passed');
+    const set = await check('no-beforeunload-always-attached', page(script('window.onbeforeunload = window.onpagehide = warn;')));
+    expect(snippets(set)).toEqual(['window.onbeforeunload = window.onpagehide = warn']);
   });
 });
 
@@ -195,6 +270,42 @@ describe('bfcache-not-restored', () => {
 
   it('is skipped by the static pass', async () => {
     expect(await check('bfcache-not-restored', page('<p>x</p>'))).toMatchObject({ status: 'skipped', reason: 'dynamic-only' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('motion-persists-under-reduced-motion', () => {
+  const ID = 'motion-persists-under-reduced-motion';
+  const facts = (motion) => ({ ...readFixtureJson('transitions/facts/restored.json'), motion });
+
+  it('says what moves, for how long, and what stops each kind of animation', async () => {
+    const res = await check(ID, page('<p>x</p>'), { dynamic: readFixtureJson('transitions/facts/masked.json') });
+    expect(res).toMatchObject({ status: 'failed', incomplete: [] });
+    const card = (n) => `body > main > ul.products > li.card:nth-of-type(${n})`;
+    expect(res.nodes.map((n) => [n.selector, n.snippet, n.message])).toEqual([
+      ['body > main > section.hero > h1', 'animation: float 3000ms infinite',
+        'It still moves under prefers-reduced-motion: reduce (animation "float", 3000 ms, endless); stop it there (animation: none), or fade it instead.'],
+      ['body > main > aside.promo', '::before animation: slide-in 400ms',
+        'Its ::before still moves under prefers-reduced-motion: reduce (animation "slide-in", 400 ms); stop it there (animation: none), or fade it instead.'],
+      [card(1), 'transition: transform 600ms',
+        'It still moves under prefers-reduced-motion: reduce (transition on transform, 600 ms); stop it there (transition: none), or fade it instead.'],
+      [card(2), 'element.animate(): margin-top 800ms',
+        "It still moves under prefers-reduced-motion: reduce (element.animate() on margin-top, 800 ms); check matchMedia('(prefers-reduced-motion: reduce)') before starting it."],
+    ]);
+    expect(res.nodes.map((n) => n.data)).toEqual([
+      { durationMs: 3000, infinite: true, kind: 'animation', name: 'float' },
+      { durationMs: 400, infinite: false, kind: 'animation', name: 'slide-in', pseudoElement: '::before' },
+      { durationMs: 600, infinite: false, kind: 'transition', name: 'transform' },
+      { durationMs: 800, infinite: false, kind: 'script', name: 'margin-top' },
+    ]);
+  });
+
+  it('passes a page on which nothing moves, and does not apply without a measurement', async () => {
+    expect((await check(ID, page('<p>x</p>'), { dynamic: facts({ animations: [] }) })).status).toBe('passed');
+    for (const motion of [null, undefined]) {
+      expect(await check(ID, page('<p>x</p>'), { dynamic: facts(motion) })).toMatchObject({ status: 'notApplicable', reason: expect.stringContaining('did not run') });
+    }
   });
 });
 
@@ -616,6 +727,13 @@ describe('analytics-without-prerender-guard', () => {
       const res = await run(js);
       expect(res.status, js).toBe(want);
     }
+  });
+
+  it('does not read a page view sent from an event attribute as running at script start', async () => {
+    const res = await run("fbq('track', 'PageView');", '<button onclick="ga(\'send\', \'pageview\')">Next</button>');
+    expect(snippets(res)).toEqual(["fbq('track', 'PageView')"]);
+    const onlyAttr = await check('analytics-without-prerender-guard', page('<button onclick="analytics.page()">Next</button>'));
+    expect(onlyAttr.status).toBe('passed');
   });
 
   it('routes findings to incomplete when a script could not be read', async () => {
